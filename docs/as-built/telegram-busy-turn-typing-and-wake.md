@@ -4,7 +4,7 @@ Follows [telegram-group-chats](telegram-group-chats.md). Code: `open/wiring/tele
 
 ### Why
 
-On tenant `primer-junee` the family session ran a set build for more than ten minutes inside one turn, blocking on `until grep …; do sleep 10; done`. A parent's message sent during that build waited in the chat's queue with no "typing…" and no reply. To the parent, the bot looked dead.
+On a hosted instance, a family's session ran a set build for more than ten minutes inside one turn, blocking on `until grep …; do sleep 10; done`. A parent's message sent during that build waited in the chat's queue with no "typing…" and no reply. To the parent, the bot looked dead.
 
 ### Typing for as long as anything runs
 
