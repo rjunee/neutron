@@ -242,12 +242,12 @@ describe('telegram chat bridge, background-job wake', () => {
   })
 
   test('a wake file starts a turn for its chat, and the file is removed', async () => {
-    drop('build-a11.json', { chat_id: Number(GROUP), text: 'primer-build a11: exit 0. Log: /x/build.log' })
+    drop('build-a11.json', { chat_id: Number(GROUP), text: 'build-set a11: exit 0. Log: /x/build.log' })
     expect(bridge.scanWake()).toBe(1)
     await turnsReach(1)
     const req = turns[0]?.req
     expect(req?.user_text).toContain(`[telegram chat=${GROUP} background-job-finished]`)
-    expect(req?.user_text).toContain('primer-build a11: exit 0')
+    expect(req?.user_text).toContain('build-set a11: exit 0')
     expect(req?.reply_sink).toBe(`telegram:${GROUP}`)
     expect(req?.channel_kind).toBe('telegram')
     expect(readdirSync(wakeDir())).toEqual([])
