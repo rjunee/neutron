@@ -7254,6 +7254,9 @@ export function buildOpenGraphComposer(
               }
             : {}),
           seen_path: joinPath(owner_home, 'telegram', 'seen-updates.json'),
+          // A background job the session started drops a JSON file here when it
+          // finishes; the bridge runs a turn for that chat so the result is posted.
+          wake_dir: joinPath(owner_home, 'telegram', 'wake'),
           chat_turn: appWsChatTurn,
           can_dispatch: (projectId) => canDispatchLiveAgent(projectId),
           transcribe: transcribeVoiceNote,
