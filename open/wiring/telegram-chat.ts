@@ -48,7 +48,7 @@
  * side unchanged.
  */
 
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, sep } from 'node:path'
 
 import type { IncomingEvent, IncomingEventReceiver } from '@neutronai/channels/types.ts'
@@ -84,6 +84,19 @@ export const TRANSCRIPT_MAX_CHARS = 4000
 export const REPLY_FILES_MAX_TOTAL_BYTES = 100 * 1024 * 1024
 /** How long shutdown waits for turns already running. */
 export const SHUTDOWN_DRAIN_MS = 10_000
+/** Telegram shows "typing…" for about 5 s per chat action; it is renewed this often while a turn runs. */
+export const TYPING_KEEPALIVE_MS = 4_000
+/** A turn that never settles stops showing "typing…" after this long. */
+export const TYPING_MAX_MS = 30 * 60_000
+/** A message that arrives while a turn is running is acknowledged if no reply came in this long. */
+export const QUEUED_ACK_MS = 20_000
+/** How often the wake folder is checked for finished background jobs. */
+export const WAKE_POLL_MS = 3_000
+/** A wake file larger than this is discarded unread. */
+export const WAKE_FILE_MAX_BYTES = 64 * 1024
+/** The notice text a wake carries into the turn is cut to this length. */
+export const WAKE_TEXT_MAX_CHARS = 4000
+export const QUEUED_ACK_TEXT = "Got it. I'm still finishing the previous job and will answer in a few minutes."
 
 export interface TelegramChatLog {
   info: (event: string, meta?: LogFields) => void
@@ -124,10 +137,24 @@ export interface TelegramChatBridgeOptions {
   reply_file_roots: ReadonlyArray<string>
   /** The general post-turn scribe the web chat runs (memory extraction); optional. */
   scribe?: (input: { text: string; topic_id: string; observed_at: number }) => void
+  /** Overrides for {@link TYPING_KEEPALIVE_MS}, {@link TYPING_MAX_MS} and {@link QUEUED_ACK_MS} (tests). */
+  typing_keepalive_ms?: number
+  typing_max_ms?: number
+  queued_ack_ms?: number
+  /**
+   * `<NEUTRON_HOME>/telegram/wake`: a background job the session started drops a
+   * `*.json` file here when it finishes (`{ "chat_id", "thread_id"?, "text" }`),
+   * and the bridge starts a turn for that chat so the session can post the
+   * result. Unset: no wake folder is watched.
+   */
+  wake_dir?: string
+  wake_poll_ms?: number
 }
 
 interface Accepted {
   event: IncomingEvent
+  /** A wake-up from a finished background job, not a person's message. */
+  wake?: boolean
   chat_id: string
   /** Forum topic the message was written in; every answer goes back to it. */
   thread_id: number | undefined
@@ -155,6 +182,14 @@ interface SavedAttachment {
 export interface TelegramChatBridge extends IncomingEventReceiver {
   /** Resolves when every turn started so far has finished (tests). */
   idle(): Promise<void>
+  /**
+   * Start a turn for a connected chat on behalf of a finished background job.
+   * The turn queues behind whatever that chat is running, like a message.
+   * False (and nothing runs) when the chat is not connected or the text is empty.
+   */
+  wake(input: { chat_id: string; thread_id?: number; text: string }): boolean
+  /** Read and act on every wake file now; returns how many turns it started (tests). */
+  scanWake(): number
   /**
    * Shutdown: stop accepting messages, start the turn for any album still being
    * gathered, and wait up to `timeout_ms` for running turns.
@@ -252,9 +287,12 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
    */
   const chatQueues = new Map<string, Promise<void>>()
   const admissions = new Map<string, Promise<void>>()
-  const enqueueChat = (chat_id: string, work: () => Promise<void>): void => {
+  const enqueueChat = (chat_id: string, work: () => Promise<void>, end: () => void): void => {
     const prev = chatQueues.get(chat_id) ?? Promise.resolve()
-    const next = prev.then(work).catch((err) => opts.log.warn('telegram_turn_failed', { chat: chat_id, error: errMsg(err) }))
+    const next = prev
+      .then(work)
+      .catch((err) => opts.log.warn('telegram_turn_failed', { chat: chat_id, error: errMsg(err) }))
+      .finally(end)
     chatQueues.set(chat_id, next)
     track(
       next.finally(() => {
@@ -278,6 +316,102 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
   }
   const typing = (to: Dest): void => {
     fireAndForget('telegram-chat.typing', opts.client.sendChatAction({ chat_id: to.chat_id, action: 'typing', ...threadField(to) }))
+  }
+
+  /**
+   * What is running for one chat (and forum topic). While any turn sent from it
+   * is unsettled, "typing…" is renewed every few seconds, so a long turn (or a
+   * message waiting behind one) never looks like a dead bot. It stops when the
+   * last turn settles, and after {@link TYPING_MAX_MS} at the latest.
+   *
+   * A message that arrives while a turn is already running gets one short
+   * acknowledgement if no reply reaches the chat within {@link QUEUED_ACK_MS}.
+   * Any reply ends the batch: the next waiting message can be acknowledged again.
+   */
+  interface ChatActivity {
+    to: Dest
+    running: number
+    keepalive: ReturnType<typeof setInterval> | null
+    typing_until: number
+    ack_timer: ReturnType<typeof setTimeout> | null
+    acked: boolean
+  }
+  const keepaliveMs = opts.typing_keepalive_ms ?? TYPING_KEEPALIVE_MS
+  const typingMaxMs = opts.typing_max_ms ?? TYPING_MAX_MS
+  const queuedAckMs = opts.queued_ack_ms ?? QUEUED_ACK_MS
+  const activity = new Map<string, ChatActivity>()
+  const activityOf = (to: Dest): ChatActivity => {
+    const key = destKey(to)
+    let a = activity.get(key)
+    if (a === undefined) {
+      a = { to, running: 0, keepalive: null, typing_until: 0, ack_timer: null, acked: false }
+      activity.set(key, a)
+    }
+    return a
+  }
+  const stopKeepalive = (a: ChatActivity): void => {
+    if (a.keepalive !== null) clearInterval(a.keepalive)
+    a.keepalive = null
+  }
+  const clearAck = (a: ChatActivity): void => {
+    if (a.ack_timer !== null) clearTimeout(a.ack_timer)
+    a.ack_timer = null
+  }
+  /** A turn for this chat is about to run. Returns the matching `end`, safe to call more than once. */
+  const beginTurn = (to: Dest, ack = true): (() => void) => {
+    const a = activityOf(to)
+    const busy = ack && a.running > 0
+    a.running++
+    typing(to)
+    if (a.keepalive === null) {
+      // The cap runs from when typing started (and restarts each time a turn
+      // finishes, which is progress), never from the newest message: a wedged
+      // turn with messages piling up behind it still stops at the cap.
+      a.typing_until = now() + typingMaxMs
+      a.keepalive = setInterval(() => {
+        if (a.running <= 0) {
+          stopKeepalive(a)
+          return
+        }
+        if (now() >= a.typing_until) {
+          stopKeepalive(a)
+          opts.log.warn('telegram_typing_capped', { chat: to.chat_id, running: a.running })
+          return
+        }
+        typing(to)
+      }, keepaliveMs)
+    }
+    if (busy && !a.acked && a.ack_timer === null) {
+      a.ack_timer = setTimeout(() => {
+        a.ack_timer = null
+        // Only while something is still waiting behind a running turn.
+        if (a.running < 2 || a.acked) return
+        a.acked = true
+        opts.log.info('telegram_queued_ack', { chat: to.chat_id, running: a.running })
+        track(say(to, QUEUED_ACK_TEXT))
+      }, queuedAckMs)
+    }
+    let ended = false
+    return () => {
+      if (ended) return
+      ended = true
+      a.running--
+      if (a.running > 0) {
+        a.typing_until = now() + typingMaxMs
+        return
+      }
+      stopKeepalive(a)
+      clearAck(a)
+      a.acked = false
+      if (activity.get(destKey(to)) === a) activity.delete(destKey(to))
+    }
+  }
+  /** A reply reached the chat: whatever was waiting has been answered. */
+  const repliedTo = (to: Dest): void => {
+    const a = activity.get(destKey(to))
+    if (a === undefined) return
+    clearAck(a)
+    a.acked = false
   }
 
   const handleCommand = async (event: IncomingEvent, to: Dest, chat_type: string): Promise<boolean> => {
@@ -478,7 +612,20 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
     }
   }
 
-  const runTurn = async (items: Accepted[]): Promise<void> => {
+  /**
+   * Runs one message's (or album's) turn. `end` is the matching `beginTurn`,
+   * taken when the message joined the chat's queue, so a message waiting behind
+   * a running turn already shows "typing…" and can be acknowledged.
+   */
+  const runTurn = async (items: Accepted[], end: () => void): Promise<void> => {
+    try {
+      await runTurnBody(items)
+    } finally {
+      end()
+    }
+  }
+
+  const runTurnBody = async (items: Accepted[]): Promise<void> => {
     const first = items[0]
     if (first === undefined) return
     const { chat_id, project_id } = first
@@ -507,12 +654,15 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
       // Nothing else came with it: there is no message to answer.
       if (saved.length === 0 && texts.length === 0) return
     }
+    const wake = first.wake === true
     // A bare answer to the last reply's choices ("2", or the choice's words)
     // is sent as that choice's value, as a tap on a button would be.
-    const offered = lastOptions.get(destKey(to))
-    lastOptions.delete(destKey(to))
+    const offered = wake ? undefined : lastOptions.get(destKey(to))
+    if (!wake) lastOptions.delete(destKey(to))
     const chosen = items.length === 1 && saved.length === 0 && offered !== undefined ? pickOption(texts[0] ?? '', offered) : null
-    const user_text = chosen ?? composeTelegramTurnText({ items: items.map((i) => i.event), chat_id, saved, texts })
+    const user_text = wake
+      ? composeTelegramWakeText({ chat_id, thread_id: first.thread_id, text: texts.join('\n\n') })
+      : chosen ?? composeTelegramTurnText({ items: items.map((i) => i.event), chat_id, saved, texts })
     // Replies are posted in order, one after the other, even when the runner
     // emits several messages for one turn.
     let chain: Promise<void> = Promise.resolve()
@@ -523,6 +673,7 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
         // clears them.
         if (ev.options !== undefined && ev.options.length > 0) lastOptions.set(destKey(to), ev.options)
         else lastOptions.delete(destKey(to))
+        repliedTo(to)
         chain = chain.then(() => sendReply(to, body)).catch((err) => {
           opts.log.warn('telegram_reply_failed', { chat: chat_id, error: errMsg(err) })
         })
@@ -530,7 +681,7 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
         typing(to)
       }
     }
-    if (opts.scribe !== undefined && chosen === null) {
+    if (opts.scribe !== undefined && chosen === null && !wake) {
       try {
         // The turn text already carries every transcript (inline or as the
         // `[voice]` line), so it goes to the scribe as it is.
@@ -543,7 +694,7 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
         opts.log.warn('telegram_scribe_failed', { chat: chat_id, error: errMsg(err) })
       }
     }
-    opts.log.info('telegram_turn_dispatched', { chat: chat_id, project: project_id, messages: items.length, files: saved.length })
+    opts.log.info('telegram_turn_dispatched', { chat: chat_id, project: project_id, messages: items.length, files: saved.length, ...(wake ? { wake: true } : {}) })
     try {
       await opts.chat_turn({
         project_slug: opts.project_slug,
@@ -630,10 +781,118 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
         let ready!: () => void
         const gathered = new Promise<void>((resolve) => { ready = resolve })
         albums.set(key, { items, timer: setTimeout(() => flushAlbum(key), albumWindow), ready })
-        enqueueChat(chat_id, () => gathered.then(() => runTurn(items)))
+        const end = beginTurn({ chat_id, thread_id })
+        enqueueChat(chat_id, () => gathered.then(() => runTurn(items, end)), end)
         return
       }
-      enqueueChat(chat_id, () => runTurn([accepted]))
+      const end = beginTurn({ chat_id, thread_id })
+      enqueueChat(chat_id, () => runTurn([accepted], end), end)
+  }
+
+  let wakeSeq = 0
+  const wake = (input: { chat_id: string; thread_id?: number; text: string }): boolean => {
+    if (closed) return false
+    const chat_id = String(input.chat_id)
+    const text = input.text.trim().slice(0, WAKE_TEXT_MAX_CHARS)
+    if (chat_id.length === 0 || text.length === 0) return false
+    let project_id: string | null
+    try {
+      project_id = opts.access.chatProject(chat_id)
+    } catch (err) {
+      opts.log.warn('telegram_wake_failed', { chat: chat_id, error: errMsg(err) })
+      return false
+    }
+    if (project_id === null) {
+      opts.log.warn('telegram_wake_unknown_chat', { chat: chat_id })
+      return false
+    }
+    const thread_id = typeof input.thread_id === 'number' && Number.isInteger(input.thread_id) ? input.thread_id : undefined
+    const at = now()
+    const event: IncomingEvent = {
+      channel_kind: 'telegram',
+      channel_topic_id: chat_id,
+      user: { channel_user_id: 'background-job', display_name: 'background job' },
+      body: { text },
+      event_id: `wake:${at}:${++wakeSeq}`,
+      received_at: at,
+      adapter_metadata: { chat_id },
+    }
+    // A wake is not a person waiting: it never triggers the queued acknowledgement.
+    const end = beginTurn({ chat_id, thread_id }, false)
+    enqueueChat(chat_id, () => runTurn([{ event, chat_id, thread_id, project_id, wake: true }], end), end)
+    opts.log.info('telegram_wake_accepted', { chat: chat_id, project: project_id })
+    return true
+  }
+
+  /**
+   * One pass over the wake folder. Each file is removed before it is acted on,
+   * so a file that breaks a turn never runs twice; an unreadable or malformed
+   * file is removed and logged.
+   */
+  const scanWake = (): number => {
+    const dir = opts.wake_dir
+    if (dir === undefined || closed) return 0
+    let names: string[]
+    try {
+      names = readdirSync(dir)
+    } catch {
+      return 0
+    }
+    let started = 0
+    for (const name of names.sort()) {
+      // Writers create `.name.tmp` (or any dot file) and rename it into place.
+      if (name.startsWith('.') || !name.endsWith('.json')) continue
+      const path = join(dir, name)
+      let raw: string | null = null
+      try {
+        const st = lstatSync(path)
+        if (st.isFile() && st.size <= WAKE_FILE_MAX_BYTES) raw = readFileSync(path, 'utf8')
+        else opts.log.warn('telegram_wake_file_rejected', { file: name, bytes: st.size })
+      } catch (err) {
+        opts.log.warn('telegram_wake_file_unreadable', { file: name, error: errMsg(err) })
+      }
+      try {
+        unlinkSync(path)
+      } catch (err) {
+        // Not removable: leave it rather than run it on every pass.
+        opts.log.warn('telegram_wake_file_unremovable', { file: name, error: errMsg(err) })
+        continue
+      }
+      if (raw === null) continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        opts.log.warn('telegram_wake_file_malformed', { file: name })
+        continue
+      }
+      const o = typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {}
+      const chat = o['chat_id']
+      const text = o['text']
+      if ((typeof chat !== 'string' && typeof chat !== 'number') || typeof text !== 'string') {
+        opts.log.warn('telegram_wake_file_malformed', { file: name })
+        continue
+      }
+      const thread = o['thread_id']
+      if (wake({ chat_id: String(chat), text, ...(typeof thread === 'number' ? { thread_id: thread } : {}) })) started++
+    }
+    return started
+  }
+
+  let wakeTimer: ReturnType<typeof setInterval> | null = null
+  if (opts.wake_dir !== undefined) {
+    try {
+      mkdirSync(opts.wake_dir, { recursive: true, mode: 0o700 })
+    } catch (err) {
+      opts.log.warn('telegram_wake_dir_failed', { error: errMsg(err) })
+    }
+    wakeTimer = setInterval(() => {
+      try {
+        scanWake()
+      } catch (err) {
+        opts.log.warn('telegram_wake_scan_failed', { error: errMsg(err) })
+      }
+    }, opts.wake_poll_ms ?? WAKE_POLL_MS)
   }
 
   return {
@@ -646,12 +905,16 @@ export function buildTelegramChatBridge(opts: TelegramChatBridgeOptions): Telegr
       track(p.catch(() => undefined))
       await p
     },
+    wake,
+    scanWake,
     async idle(): Promise<void> {
       for (const key of [...albums.keys()]) flushAlbum(key)
       while (inFlight.size > 0) await Promise.all([...inFlight])
     },
     async close(timeout_ms: number = SHUTDOWN_DRAIN_MS): Promise<void> {
       closed = true
+      if (wakeTimer !== null) clearInterval(wakeTimer)
+      wakeTimer = null
       for (const key of [...albums.keys()]) flushAlbum(key)
       let timer: ReturnType<typeof setTimeout> | undefined
       let expired = false
@@ -782,6 +1045,19 @@ export function composeTelegramTurnText(input: {
  * Told to the agent on every Telegram turn, right under the header: where the
  * reply goes and how to send a file with it.
  */
+/**
+ * The turn text when a background job the session started has finished: the
+ * session posts the result to the chat it names, as it would answer a message.
+ */
+export function composeTelegramWakeText(input: { chat_id: string; thread_id: number | undefined; text: string }): string {
+  return [
+    `[telegram chat=${input.chat_id}${input.thread_id !== undefined ? ` thread=${input.thread_id}` : ''} background-job-finished]`,
+    TELEGRAM_REPLY_NOTE,
+    'A background job you started for this chat has finished. Its notice follows. Check the result and tell the chat how it went.',
+    input.text,
+  ].join('\n')
+}
+
 export const TELEGRAM_REPLY_NOTE =
   '(Your reply goes to this Telegram chat. To send a file with it, put each file on its own line of the reply as [[file: /absolute/path]]; images go as photos, mp4 as video, anything else as a document; at most 10 files. Only files inside a project folder (Projects/<project>/), telegram/outbox/ or a folder the operator allowed can be sent; copy a file there first if needed.)'
 
